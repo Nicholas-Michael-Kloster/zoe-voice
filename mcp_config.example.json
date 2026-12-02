@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "zoe-voice": {
+      "command": "/home/cowboy/zoe-voice/.venv/bin/python",
+      "args": [
+        "-u",
+        "-m",
+        "zoe_voice.mcp_server"
+      ],
+      "env": {
+        "PYTHONPATH": "/home/cowboy/zoe-voice"
+      }
+    }
+  }
+}

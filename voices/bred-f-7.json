@@ -1,0 +1,12 @@
+{
+  "name": "bred-f-7",
+  "backend": "kokoro",
+  "blend": {
+    "bf_isabella": 0.108,
+    "af_kore": 0.094,
+    "af_jessica": 0.798
+  },
+  "lang": "en-us",
+  "base_f0": 200,
+  "about": "Option 4 - bred voice (seed 7): bf_isabella:0.108, af_kore:0.094, af_jessica:0.798"
+}

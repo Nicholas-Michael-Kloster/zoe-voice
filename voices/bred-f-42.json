@@ -1,0 +1,16 @@
+{
+  "name": "bred-f-42",
+  "backend": "kokoro",
+  "blend": {
+    "bf_lily": 0.694,
+    "bf_emma": 0.069,
+    "bf_alice": 0.237
+  },
+  "lang": "en-gb",
+  "base_f0": 200,
+  "about": "Option 4 - bred voice (seed 42): bf_lily:0.694, bf_emma:0.069, bf_alice:0.237",
+  "mutate": {
+    "seed": 42,
+    "amount": 0.04
+  }
+}

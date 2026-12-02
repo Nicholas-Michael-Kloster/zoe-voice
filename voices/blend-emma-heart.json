@@ -1,0 +1,11 @@
+{
+  "name": "blend-emma-heart",
+  "backend": "kokoro",
+  "blend": {
+    "bf_emma": 0.0,
+    "af_heart": 0.0
+  },
+  "lang": "en-us",
+  "base_f0": 200,
+  "about": "Option 4 - custom blend bf_emma:0, af_heart:0"
+}

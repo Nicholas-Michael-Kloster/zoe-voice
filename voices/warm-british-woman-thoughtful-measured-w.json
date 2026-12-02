@@ -1,0 +1,23 @@
+{
+  "name": "warm-british-woman-thoughtful-measured-w",
+  "backend": "kokoro",
+  "blend": {
+    "bf_emma": 0.726,
+    "bf_alice": 0.137,
+    "bf_isabella": 0.137
+  },
+  "lang": "en-gb",
+  "base_f0": 200,
+  "about": "Option 8 - designed from text: \"warm British woman, thoughtful, measured, with dry wry humor\"",
+  "speed": 0.95,
+  "personality": {
+    "amusement": 58,
+    "excitement": 34,
+    "warmth": 92
+  },
+  "description": "warm British woman, thoughtful, measured, with dry wry humor",
+  "post": {
+    "warmth_db": 1.5,
+    "high_db": 0.0
+  }
+}

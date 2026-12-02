@@ -1,0 +1,22 @@
+{
+  "name": "bright-energetic-young-american-woman-pl",
+  "backend": "kokoro",
+  "blend": {
+    "af_bella": 0.411,
+    "af_sky": 0.411,
+    "af_jessica": 0.179
+  },
+  "lang": "en-us",
+  "base_f0": 200,
+  "about": "Option 8 - designed from text: \"bright energetic young American woman, playful\"",
+  "speed": 1.07,
+  "personality": {
+    "amusement": 58,
+    "excitement": 66
+  },
+  "description": "bright energetic young American woman, playful",
+  "post": {
+    "warmth_db": 0.0,
+    "high_db": 1.0
+  }
+}

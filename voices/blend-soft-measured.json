@@ -1,0 +1,12 @@
+{
+  "name": "blend-soft-measured",
+  "backend": "kokoro",
+  "blend": {
+    "bf_emma": 0.5,
+    "af_nicole": 0.3,
+    "af_sarah": 0.2
+  },
+  "lang": "en-us",
+  "base_f0": 200,
+  "about": "Option 4 - custom blend bf_emma:0.5, af_nicole:0.3, af_sarah:0.2"
+}

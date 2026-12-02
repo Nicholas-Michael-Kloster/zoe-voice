@@ -1,0 +1,16 @@
+.venv/
+models/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.so
+auditions/
+demos/
+consent/
+.env
+*.key
+*.pem
+credentials.json
+secrets.yaml
