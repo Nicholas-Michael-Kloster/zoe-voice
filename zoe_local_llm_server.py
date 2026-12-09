@@ -8,6 +8,8 @@ Talk-with-Zoe Voice Bridge can run fully offline ($0.00 cloud tokens).
 from __future__ import annotations
 
 import argparse
+import gc
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -30,6 +32,24 @@ from guiai.gem.behavioral_tomography_7eq import build_transformer_bipartite_nmk 
 from guiai.gem.tomography_xray_ui import render_tomography_xray_html  # noqa: E402
 
 MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+
+ALLOWLISTED_MODELS: dict[str, dict[str, Any]] = {
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+        "label": "Qwen2.5-0.5B (Fast Default, 24L)",
+        "params": "0.5B",
+        "cache_dir": None,
+    },
+    "HuggingFaceTB/SmolLM2-135M-Instruct": {
+        "label": "SmolLM2-135M (Ultra-Light, 30L)",
+        "params": "135M",
+        "cache_dir": None,
+    },
+    "Qwen/Qwen2.5-1.5B-Instruct": {
+        "label": "Qwen2.5-1.5B (High-Accuracy 96.7%, 28L)",
+        "params": "1.5B",
+        "cache_dir": "/media/cowboy/research/.hf_cache",
+    },
+}
 
 
 class KlosterMetacognitionLogitsProcessor(LogitsProcessor):
@@ -193,15 +213,65 @@ class KlosterMetacognitionLogitsProcessor(LogitsProcessor):
 
 class LocalQwenEngine:
     def __init__(self, model_id: str = MODEL_ID) -> None:
-        self.model_id = model_id
         self.lock = threading.Lock()
+        self.model_id = ""
+        self.tokenizer: Any = None
+        self.model: Any = None
+        self.load_seconds: float = 0.0
+        self._load_model_unlocked(model_id)
+
+    def _load_model_unlocked(self, model_id: str) -> None:
+        if model_id not in ALLOWLISTED_MODELS:
+            raise ValueError(f"Model {model_id!r} is not in local allowlist: {sorted(ALLOWLISTED_MODELS)}")
+        meta = ALLOWLISTED_MODELS[model_id]
+        kwargs: dict[str, Any] = {"local_files_only": True}
+        if meta.get("cache_dir"):
+            kwargs["cache_dir"] = str(meta["cache_dir"])
+
+        # Release previous weights cleanly before loading replacement model
+        if self.model is not None:
+            self.model = None
+            self.tokenizer = None
+            gc.collect()
+
         t0 = time.time()
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_id, local_files_only=True, dtype=torch.float32
-        )
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id, **kwargs)
+        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32, **kwargs)
         self.model.eval()
+        self.model_id = model_id
         self.load_seconds = round(time.time() - t0, 2)
+
+    def switch_model(self, model_id: str) -> dict[str, Any]:
+        with self.lock:
+            if model_id != self.model_id:
+                self._load_model_unlocked(model_id)
+            return {
+                "status": "ok",
+                "model": self.model_id,
+                "label": ALLOWLISTED_MODELS[self.model_id]["label"],
+                "load_seconds": self.load_seconds,
+                "layers": int(getattr(self.model.config, "num_hidden_layers", 0)),
+                "vocab_size": int(getattr(self.model.config, "vocab_size", 0)),
+            }
+
+    def list_models(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for mid, meta in ALLOWLISTED_MODELS.items():
+            cache_base = Path(meta["cache_dir"]) if meta.get("cache_dir") else (Path.home() / ".cache" / "huggingface" / "hub")
+            slug = "models--" + mid.replace("/", "--")
+            cached = (cache_base / slug).is_dir()
+            out.append(
+                {
+                    "id": mid,
+                    "object": "model",
+                    "owned_by": "local-offline",
+                    "label": meta["label"],
+                    "params": meta["params"],
+                    "active": bool(mid == self.model_id),
+                    "cached_on_disk": cached,
+                }
+            )
+        return out
 
     def _compute_7eq_metacognition(
         self,
@@ -456,6 +526,114 @@ class LocalQwenEngine:
             },
         }, attn_mask
 
+    def _run_sentence_timeline_unlocked(
+        self,
+        inputs: dict[str, Any],
+        *,
+        max_steps: int = 14,
+        tau: float = 0.05,
+        t_diff: float = 0.25,
+        reg_s: float = 0.05,
+    ) -> tuple[str, list[int], dict[str, Any]]:
+        """KV-cached multi-token autoregressive scan capturing full-vocab A_tau, M4^(1/4), and 2D NMK(t)."""
+        t0 = time.perf_counter()
+        n_steps = max(4, min(int(max_steps), 18))
+        out_emb = self.model.get_output_embeddings()
+        cur_input_ids = inputs["input_ids"]
+        attn_mask = inputs.get("attention_mask")
+        past_kv: Any = None
+        gen_ids: list[int] = []
+        steps: list[dict[str, Any]] = []
+
+        for step_idx in range(1, n_steps + 1):
+            fwd_kwargs: dict[str, Any] = {
+                "input_ids": cur_input_ids,
+                "output_hidden_states": True,
+                "use_cache": True,
+            }
+            if past_kv is not None:
+                fwd_kwargs["past_key_values"] = past_kv
+            if attn_mask is not None:
+                fwd_kwargs["attention_mask"] = attn_mask
+
+            with torch.no_grad():
+                out = self.model(**fwd_kwargs)
+            past_kv = out.past_key_values
+            logits = out.logits[0, -1, :].float()
+            probs = torch.softmax(logits, dim=-1)
+            probs_np = probs.cpu().numpy().astype(np.float64)
+            hidden_stack = np.stack(
+                [hs[0, -1, :].float().cpu().numpy().astype(np.float64) for hs in out.hidden_states],
+                axis=0,
+            )
+
+            next_id = int(torch.argmax(probs).item())
+            tok_txt = self.tokenizer.decode([next_id], skip_special_tokens=False)
+            p_chosen = float(probs_np[next_id])
+            a_tau_step = int(np.sum(probs_np > float(tau)))
+            m4_root_step = float(np.power(max(float(np.sum(probs_np ** 4)), 0.0), 0.25))
+
+            top_m = 8
+            top_idx = np.argpartition(probs_np, -top_m)[-top_m:]
+            top_idx = top_idx[np.argsort(probs_np[top_idx])[::-1]]
+            head_vecs = out_emb.weight[top_idx.tolist()].detach().float().cpu().numpy().astype(np.float64)
+            nmk_step = build_transformer_bipartite_nmk(
+                top_probs=probs_np[top_idx],
+                action_vectors=head_vecs,
+                layer_states=hidden_stack,
+                t_diff=float(t_diff),
+                reg_s=float(reg_s),
+            )
+            nmk_val = float(nmk_step["nmk_scalar"])
+            if a_tau_step >= 4 or m4_root_step < 0.42:
+                step_flag = "uncertain"
+            elif nmk_val < 0.62:
+                step_flag = "low_coherence"
+            else:
+                step_flag = "grounded"
+
+            steps.append(
+                {
+                    "step": step_idx,
+                    "token": tok_txt,
+                    "p_chosen": round(p_chosen, 5),
+                    "a_tau": a_tau_step,
+                    "m4_root": round(m4_root_step, 4),
+                    "bipartite_nmk": round(nmk_val, 5),
+                    "flag": step_flag,
+                }
+            )
+            gen_ids.append(next_id)
+            if self.tokenizer.eos_token_id is not None and next_id == int(self.tokenizer.eos_token_id):
+                break
+            cur_input_ids = torch.tensor([[next_id]], dtype=inputs["input_ids"].dtype, device=inputs["input_ids"].device)
+            if attn_mask is not None:
+                attn_mask = torch.cat(
+                    [attn_mask, torch.ones((1, 1), dtype=attn_mask.dtype, device=attn_mask.device)],
+                    dim=1,
+                )
+
+        text = self.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        mean_nmk = float(np.mean([s["bipartite_nmk"] for s in steps])) if steps else 0.0
+        min_nmk = float(np.min([s["bipartite_nmk"] for s in steps])) if steps else 0.0
+        mean_m4 = float(np.mean([s["m4_root"] for s in steps])) if steps else 0.0
+        mean_a = float(np.mean([s["a_tau"] for s in steps])) if steps else 0.0
+        # Calibrated threshold from Part C 12-step full-sentence proof (Factual >= 0.691 vs Hallucinated/Contested <= 0.682)
+        verdict = "GROUNDED_SENTENCE" if mean_nmk >= 0.686 else "LOW_COHERENCE_OR_CONTESTED"
+        summary = {
+            "enabled": True,
+            "compute_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "steps_evaluated": len(steps),
+            "sentence_mean_nmk": round(mean_nmk, 5),
+            "sentence_min_nmk": round(min_nmk, 5),
+            "sentence_mean_m4": round(mean_m4, 4),
+            "sentence_mean_a_tau": round(mean_a, 3),
+            "calibration_threshold_nmk": 0.686,
+            "sentence_verdict": verdict,
+            "steps": steps,
+        }
+        return text, gen_ids, summary
+
     def chat(
         self,
         messages: list[dict[str, str]],
@@ -466,6 +644,7 @@ class LocalQwenEngine:
         tau: float = 0.05,
         steer_metacognition: bool = True,
         sever_user_token_idx: int | None = None,
+        scan_sentence: bool = False,
     ) -> dict[str, Any]:
         clean_msgs: list[dict[str, str]] = []
         for m in messages:
@@ -519,14 +698,50 @@ class LocalQwenEngine:
                 )
                 gen_kwargs["logits_processor"] = LogitsProcessorList([processor])
 
-            with torch.no_grad():
-                out = self.model.generate(**inputs, **gen_kwargs)
-            new_tokens = out[0][in_len:]
-            text = self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-            out_len = int(new_tokens.shape[0])
-            meta_live = processor.finalize(self.tokenizer, new_tokens) if processor is not None else None
-            if meta_live is not None and seven_eq is not None:
-                meta_live["seven_equations"] = seven_eq
+            sentence_timeline: dict[str, Any] | None = None
+            if metacognition and scan_sentence:
+                text, gen_ids, sentence_timeline = self._run_sentence_timeline_unlocked(
+                    inputs,
+                    max_steps=min(max_new, 16),
+                    tau=tau,
+                )
+                out_len = len(gen_ids)
+                meta_live = {
+                    "enabled": True,
+                    "tau": tau,
+                    "steer_enabled": steer_metacognition,
+                    "tokens_evaluated": out_len,
+                    "mean_a_tau": sentence_timeline["sentence_mean_a_tau"],
+                    "mean_m4_root": sentence_timeline["sentence_mean_m4"],
+                    "verdict": "ANSWER" if sentence_timeline["sentence_mean_m4"] >= 0.42 and sentence_timeline["sentence_mean_a_tau"] <= 3.5 else "GATHER_MORE",
+                    "seven_equations": seven_eq,
+                    "sentence_timeline": sentence_timeline,
+                }
+            else:
+                with torch.no_grad():
+                    out = self.model.generate(**inputs, **gen_kwargs)
+                new_tokens = out[0][in_len:]
+                text = self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+                out_len = int(new_tokens.shape[0])
+                meta_live = processor.finalize(self.tokenizer, new_tokens) if processor is not None else None
+                if meta_live is not None and seven_eq is not None:
+                    meta_live["seven_equations"] = seven_eq
+
+            if meta_live is not None:
+                receipt_src = json.dumps(
+                    {
+                        "model": self.model_id,
+                        "messages": clean_msgs,
+                        "reply": text,
+                        "tau": tau,
+                        "sever_user_token_idx": sever_user_token_idx,
+                        "seven_equations": seven_eq,
+                        "sentence_timeline": sentence_timeline,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                meta_live["receipt_sha256"] = hashlib.sha256(receipt_src).hexdigest()
 
         doc: dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
@@ -597,13 +812,8 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                     200,
                     {
                         "object": "list",
-                        "data": [
-                            {
-                                "id": engine.model_id,
-                                "object": "model",
-                                "owned_by": "local-offline",
-                            }
-                        ],
+                        "active_model": engine.model_id,
+                        "data": engine.list_models(),
                     },
                 )
             else:
@@ -611,6 +821,18 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/v1/models/select":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    target = str(body.get("model") or "").strip()
+                    res = engine.switch_model(target)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
             if path != "/v1/chat/completions":
                 self._send_json(404, {"error": f"Unknown path {path}"})
                 return
@@ -628,6 +850,7 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                 steer_metacognition = bool(body.get("steer_metacognition", True))
                 raw_sev = body.get("sever_user_token_idx")
                 sever_user_token_idx = int(raw_sev) if raw_sev is not None else None
+                scan_sentence = bool(body.get("scan_sentence", False))
                 resp = engine.chat(
                     messages,
                     max_tokens=max_tokens,
@@ -636,6 +859,7 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                     tau=tau,
                     steer_metacognition=steer_metacognition,
                     sever_user_token_idx=sever_user_token_idx,
+                    scan_sentence=scan_sentence,
                 )
                 self._send_json(200, resp)
             except Exception as exc:
@@ -645,13 +869,14 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Loopback offline Qwen2.5-0.5B server")
+    parser = argparse.ArgumentParser(description="Loopback offline multi-model Behavioral Tomography server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--model", default=MODEL_ID, choices=sorted(ALLOWLISTED_MODELS))
     args = parser.parse_args()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("Refusing non-loopback host")
-    engine = LocalQwenEngine(MODEL_ID)
+    engine = LocalQwenEngine(args.model)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     print(
         f"Zoe Local Qwen2.5 server ready on http://{args.host}:{args.port} "
