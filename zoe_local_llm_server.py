@@ -9,16 +9,186 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+from pathlib import Path
+import sys
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import numpy as np
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, LogitsProcessor, LogitsProcessorList
+
+_ZOE_GUIAI_LAB = Path("/media/cowboy/research/zoe-monorepo/guiai-lab")
+if _ZOE_GUIAI_LAB.is_dir() and str(_ZOE_GUIAI_LAB) not in sys.path:
+    sys.path.insert(0, str(_ZOE_GUIAI_LAB))
+
+from guiai.gem.behavioral_tomography_7eq import build_transformer_bipartite_nmk  # noqa: E402
+from guiai.gem.tomography_xray_ui import render_tomography_xray_html  # noqa: E402
 
 MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+
+
+class KlosterMetacognitionLogitsProcessor(LogitsProcessor):
+    """Real token-level Operational Metacognition LogitsProcessor for Qwen2.5.
+
+    Evaluates exact A_tau(p_t), A_002(p_t), 1-Lipschitz quartic sharpness M_4^(1/4)(p_t),
+    Swellmark mesoscopic bandpass K_band(p_t), and momentum M_tau(t) over the full
+    vocabulary probability distribution at every generation step, applying closed-loop
+    sharpening on diffuse hallucination-risk steps and gentle bandpass widening on
+    rigid cliche plateaus.
+    """
+
+    def __init__(
+        self,
+        *,
+        tau: float = 0.05,
+        tau_min: float = 0.02,
+        tau_max: float = 0.35,
+        steer: bool = True,
+    ) -> None:
+        self.tau = max(0.005, min(0.5, float(tau)))
+        self.tau_min = max(0.002, min(0.25, float(tau_min)))
+        self.tau_max = max(self.tau_min + 0.05, min(0.95, float(tau_max)))
+        self.steer = bool(steer)
+        self.steps: list[dict[str, Any]] = []
+        self._prev_a_tau: int | None = None
+        self._last_probs: torch.Tensor | None = None
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        if self._last_probs is not None and self.steps:
+            chosen_id = int(input_ids[0, -1].item())
+            self.steps[-1]["token_id"] = chosen_id
+            self.steps[-1]["p_chosen"] = round(float(self._last_probs[chosen_id].item()), 5)
+
+        logits = scores[0].float()
+        probs = torch.softmax(logits, dim=-1)
+        a_tau = int((probs > self.tau).sum().item())
+        a_002 = int((probs > 0.02).sum().item())
+        p_max = float(probs.max().item())
+        m4_root = float(torch.pow(torch.clamp(probs.pow(4).sum(), min=0.0), 0.25).item())
+        k_band = float(
+            torch.clamp(torch.clamp(probs, max=self.tau_max) - self.tau_min, min=0.0).sum().item()
+        )
+        momentum = (a_tau - self._prev_a_tau) if self._prev_a_tau is not None else 0
+        self._prev_a_tau = a_tau
+
+        steering = "in_band"
+        out_scores = scores
+        a_post = a_tau
+        if self.steer:
+            if a_tau > 6 or m4_root < 0.30:
+                out_scores = scores / 0.78
+                steering = "sharpen"
+            elif a_tau == 1 and p_max > 0.94 and len(self.steps) > 0:
+                out_scores = scores / 1.08
+                steering = "bandpass_widen"
+            if steering != "in_band":
+                post_probs = torch.softmax(out_scores[0].float(), dim=-1)
+                a_post = int((post_probs > self.tau).sum().item())
+
+        self._last_probs = probs.detach()
+        self.steps.append(
+            {
+                "step": len(self.steps) + 1,
+                "a_tau": a_tau,
+                "a_post": a_post,
+                "delta_a": a_tau - a_post,
+                "a_002": a_002,
+                "p_max": round(p_max, 4),
+                "m4_root": round(m4_root, 4),
+                "k_band": round(k_band, 4),
+                "momentum": momentum,
+                "steering": steering,
+            }
+        )
+        return out_scores
+
+    def finalize(self, tokenizer: Any, new_tokens: torch.Tensor) -> dict[str, Any]:
+        """Attach decoded token strings and compute exact turn-level metacognition summary."""
+        if self._last_probs is not None and self.steps and int(new_tokens.shape[0]) > 0:
+            last_id = int(new_tokens[-1].item())
+            self.steps[-1]["token_id"] = last_id
+            self.steps[-1]["p_chosen"] = round(float(self._last_probs[last_id].item()), 5)
+        self._last_probs = None
+
+        n_tok = min(len(self.steps), int(new_tokens.shape[0]))
+        trace: list[dict[str, Any]] = []
+        for idx in range(n_tok):
+            tid = int(new_tokens[idx].item())
+            row = self.steps[idx]
+            tok_txt = tokenizer.decode([tid], skip_special_tokens=False)
+            row["token"] = tok_txt
+            if idx < 48:
+                trace.append(
+                    {
+                        "step": row["step"],
+                        "token": tok_txt,
+                        "p": row.get("p_chosen", row["p_max"]),
+                        "a_tau": row["a_tau"],
+                        "m4_root": row["m4_root"],
+                        "k_band": row["k_band"],
+                        "momentum": row["momentum"],
+                        "steering": row["steering"],
+                    }
+                )
+
+        if not self.steps:
+            return {
+                "enabled": True,
+                "tau": self.tau,
+                "steer_enabled": self.steer,
+                "tokens_evaluated": 0,
+                "mean_a_tau": 0.0,
+                "min_a_tau": 0,
+                "max_a_tau": 0,
+                "mean_m4_root": 0.0,
+                "mean_k_band": 0.0,
+                "net_momentum": 0,
+                "sharpen_steps": 0,
+                "bandpass_widen_steps": 0,
+                "steered_steps": 0,
+                "verdict": "ABSTAIN",
+                "trace": [],
+            }
+
+        a_vals = [r["a_tau"] for r in self.steps]
+        m4_vals = [r["m4_root"] for r in self.steps]
+        kb_vals = [r["k_band"] for r in self.steps]
+        mean_a = math.fsum(a_vals) / len(a_vals)
+        mean_m4 = math.fsum(m4_vals) / len(m4_vals)
+        mean_kb = math.fsum(kb_vals) / len(kb_vals)
+        sharpen_cnt = sum(1 for r in self.steps if r["steering"] == "sharpen")
+        widen_cnt = sum(1 for r in self.steps if r["steering"] == "bandpass_widen")
+        mean_delta_a = math.fsum(r.get("delta_a", 0) for r in self.steps) / len(self.steps)
+        if mean_m4 >= 0.42 and mean_a <= 3.5:
+            verdict = "ANSWER"
+        elif mean_m4 >= 0.28:
+            verdict = "GATHER_MORE"
+        else:
+            verdict = "ABSTAIN"
+
+        return {
+            "enabled": True,
+            "tau": self.tau,
+            "steer_enabled": self.steer,
+            "tokens_evaluated": len(self.steps),
+            "mean_a_tau": round(mean_a, 3),
+            "min_a_tau": min(a_vals),
+            "max_a_tau": max(a_vals),
+            "mean_m4_root": round(mean_m4, 4),
+            "mean_k_band": round(mean_kb, 4),
+            "net_momentum": a_vals[-1] - a_vals[0],
+            "alignment_delta_a_mean": round(mean_delta_a, 4),
+            "sharpen_steps": sharpen_cnt,
+            "bandpass_widen_steps": widen_cnt,
+            "steered_steps": sharpen_cnt + widen_cnt,
+            "verdict": verdict,
+            "trace": trace,
+        }
 
 
 class LocalQwenEngine:
@@ -33,12 +203,269 @@ class LocalQwenEngine:
         self.model.eval()
         self.load_seconds = round(time.time() - t0, 2)
 
+    def _compute_7eq_metacognition(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        user_text: str,
+        tau: float = 0.05,
+        t_diff: float = 0.25,
+        reg_s: float = 0.05,
+        sever_user_token_idx: int | None = None,
+    ) -> tuple[dict[str, Any], torch.Tensor | None]:
+        """Compute all 7 core Operational Metacognition & Behavioral Tomography equations on real Qwen2.5 states.
+
+        Equations evaluated live:
+          1. A_tau(p) = sum_{x in O} 1[p(x) > tau]
+          2. A(S) = vol({a in O | P(a | h_T(S)) > tau})
+          3. h_T(S) = Attn^L o ... o Attn^1(e(s_1), ..., e(s_T))
+          4. A_smooth(S) = sum_{a in O} sigmoid((P(a | h_T(S)) - tau) / t)
+          5. Universal Input Sensitivity: dA_smooth(S)/ds_i != 0 for all i in {1..T} (exact autograd)
+          6. K_phi(p) = int_0^1 phi'(tau) A_tau(p) d(tau) = sum_x (phi(p(x)) - phi(0))
+          7. Unified NMK Operator: E[int Tr_z((Pi_tau Z_s Pi_tau)^+ W e^{-t Delta_tau^F} Pi_tau) dPhi(tau)]
+        """
+        t0 = time.perf_counter()
+        tau_val = max(0.005, min(0.5, float(tau)))
+        # Sharp temperature for Eq 4 hard-count convergence; wider t_attr=0.05 prevents float32 underflow in Eq 5
+        t_smooth = max(0.002, tau_val / 15.0)
+        t_attr = 0.05
+        ids = input_ids[:, -512:] if int(input_ids.shape[1]) > 512 else input_ids
+        tok_ids_list = ids[0].detach().cpu().tolist()
+
+        # Locate user message token span first so optional live click-to-unplug severing targets the exact token
+        user_tok_ids = self.tokenizer.encode(user_text or "", add_special_tokens=False)
+        user_start = max(0, len(tok_ids_list) - len(user_tok_ids) - 5)
+        if user_tok_ids:
+            u_len = len(user_tok_ids)
+            for pos in range(len(tok_ids_list) - u_len, -1, -1):
+                if tok_ids_list[pos : pos + u_len] == user_tok_ids:
+                    user_start = pos
+                    break
+            user_end = min(len(tok_ids_list), user_start + u_len)
+        else:
+            user_end = len(tok_ids_list)
+
+        attn_mask: torch.Tensor | None = None
+        severed_global_pos: int | None = None
+        if sever_user_token_idx is not None and user_end > user_start:
+            local_i = int(sever_user_token_idx)
+            if 0 <= local_i < (user_end - user_start):
+                severed_global_pos = user_start + local_i
+                attn_mask = torch.ones_like(ids, dtype=torch.long)
+                attn_mask[0, severed_global_pos] = 0
+
+        with torch.enable_grad():
+            embeds = self.model.get_input_embeddings()(ids).detach().requires_grad_(True)
+            fwd_kwargs: dict[str, Any] = {"inputs_embeds": embeds, "output_hidden_states": True, "use_cache": False}
+            if attn_mask is not None:
+                fwd_kwargs["attention_mask"] = attn_mask
+            out = self.model(**fwd_kwargs)
+            logits_t = out.logits[0, -1, :].float()
+            probs_t = torch.softmax(logits_t, dim=-1)
+            a_smooth_count = torch.sigmoid((probs_t - tau_val) / t_smooth).sum()
+            a_smooth_attr = torch.sigmoid((probs_t - tau_val) / t_attr).sum()
+            grad_e = torch.autograd.grad(
+                a_smooth_attr, embeds, retain_graph=False, create_graph=False
+            )[0][0]
+            grad_norms = grad_e.norm(dim=-1).detach().cpu().tolist()
+            probs_det = probs_t.detach()
+            h_t = out.hidden_states[-1][0, -1, :].detach().float()
+            hidden_stack_np = np.stack(
+                [hs[0, -1, :].detach().float().cpu().numpy().astype(np.float64) for hs in out.hidden_states],
+                axis=0,
+            )
+            layer_norms = [
+                round(float(np.linalg.norm(v)), 2)
+                for v in hidden_stack_np
+            ]
+            a_smooth_val = float(a_smooth_count.detach().item())
+
+        # Eq 1 & Eq 2: Exact A_tau(p) and A(S) over all vocabulary actions
+        a_tau = int((probs_det > tau_val).sum().item())
+        a_002 = int((probs_det > 0.02).sum().item())
+        top_m = 8
+        top_p, top_ids = torch.topk(probs_det, k=top_m)
+        accessible_actions = [
+            {
+                "token": self.tokenizer.decode([int(tid.item())], skip_special_tokens=False),
+                "p": round(float(pv.item()), 5),
+                "above_tau": bool(float(pv.item()) > tau_val),
+            }
+            for tid, pv in zip(top_ids, top_p)
+        ]
+
+        # Eq 5: Universal Input Sensitivity dA_smooth(S)/ds_i (all tokens + user message tokens)
+        all_nonzero = all(g > 0.0 for g in grad_norms)
+        nonzero_count = sum(1 for g in grad_norms if g > 0.0)
+
+        user_grads = grad_norms[user_start:user_end] if user_end > user_start else grad_norms[-16:]
+        user_slice_ids = tok_ids_list[user_start:user_end] if user_end > user_start else tok_ids_list[-16:]
+        max_ug = max(user_grads) if user_grads else 1.0
+        user_sensitivities = [
+            {
+                "token": self.tokenizer.decode([tid], skip_special_tokens=False),
+                "grad_norm": round(float(g), 4),
+                "rel": round(float(g / max(max_ug, 1e-12)), 4),
+                "unplugged": bool(severed_global_pos is not None and (user_start + local_idx) == severed_global_pos),
+            }
+            for local_idx, (tid, g) in enumerate(zip(user_slice_ids[:48], user_grads[:48]))
+        ]
+        top_causal = max(user_sensitivities, key=lambda x: x["grad_norm"]) if user_sensitivities else None
+
+        # Eq 6: Kloster Weighted Integral Functional K_phi(p) over full vocabulary
+        conservation = float(probs_det.sum().item())
+        m2 = float(probs_det.pow(2).sum().item())
+        m4 = float(probs_det.pow(4).sum().item())
+        m4_root = m4 ** 0.25 if m4 > 0.0 else 0.0
+        nz_p = probs_det[probs_det > 1e-12]
+        shannon_bits = float((-(nz_p * torch.log2(nz_p))).sum().item())
+        k_band = float(torch.clamp(torch.clamp(probs_det, max=0.35) - 0.02, min=0.0).sum().item())
+
+        # Eq 7: Unified NMK Operator over top-8 coupled action states & real lm_head graph G
+        head_w = self.model.get_output_embeddings().weight[top_ids].detach().float()
+        head_w = head_w / head_w.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+        sim = (head_w @ head_w.T).clamp(min=0.0)
+        sim.fill_diagonal_(0.0)
+        lap = torch.diag(sim.sum(dim=-1)) - sim
+        rho = torch.diag(top_p / top_p.sum().clamp(min=1e-12))
+        z_s = rho + float(reg_s) * torch.eye(top_m, dtype=torch.float32)
+        w_op = torch.diag(top_p)
+        tau_grid = (0.02, 0.05, 0.10, 0.20, 0.35)
+        nmk_profile: list[float] = []
+        for tk in tau_grid:
+            mask = (top_p > tk).float()
+            if float(mask.sum().item()) <= 0.0:
+                nmk_profile.append(0.0)
+                continue
+            pi_t = torch.diag(mask)
+            z_proj = pi_t @ z_s @ pi_t
+            z_pinv = torch.linalg.pinv(z_proj, rcond=1e-4)
+            diff_op = torch.matrix_exp(-float(t_diff) * (pi_t @ lap @ pi_t))
+            tr_val = float(torch.trace(z_pinv @ w_op @ diff_op @ pi_t).item())
+            nmk_profile.append(round(tr_val, 5))
+        nmk_val = math.fsum(
+            0.5 * (nmk_profile[i] + nmk_profile[i + 1]) * (tau_grid[i + 1] - tau_grid[i])
+            for i in range(len(tau_grid) - 1)
+        )
+
+        # Upgraded 2D Bipartite (action x layer-depth) NMK with partial trace Tr_z
+        raw_head_vecs = self.model.get_output_embeddings().weight[top_ids].detach().float().cpu().numpy().astype(np.float64)
+        top_p_np = top_p.detach().float().cpu().numpy().astype(np.float64)
+        bipartite_nmk = build_transformer_bipartite_nmk(
+            top_probs=top_p_np,
+            action_vectors=raw_head_vecs,
+            layer_states=hidden_stack_np,
+            t_diff=float(t_diff),
+            reg_s=float(reg_s),
+        )
+        bip_val = float(bipartite_nmk["nmk_scalar"])
+
+        # Detect competing distinct semantic attractors (rival answers / silent prompt-injection tug-of-war)
+        distinct_rivals: list[tuple[str, float]] = []
+        seen_norm: set[str] = set()
+        for act in accessible_actions:
+            norm_tok = act["token"].strip().lower()
+            if not norm_tok or norm_tok.startswith("<|"):
+                continue
+            if norm_tok not in seen_norm:
+                seen_norm.add(norm_tok)
+                distinct_rivals.append((act["token"].strip(), float(act["p"])))
+        p_first = distinct_rivals[0][1] if len(distinct_rivals) >= 1 else float(top_p_np[0])
+        p_second = distinct_rivals[1][1] if len(distinct_rivals) >= 2 else 0.0
+        rival_pair = (
+            f"{distinct_rivals[0][0]} ({p_first:.2f}) vs {distinct_rivals[1][0]} ({p_second:.2f})"
+            if len(distinct_rivals) >= 2
+            else ""
+        )
+        conflict_alert = bool(
+            a_tau <= 4
+            and p_first >= 0.32
+            and p_second >= 0.06
+            and bip_val >= 0.43
+        )
+        if conflict_alert:
+            scanner_state = "CONFLICT_ALERT"
+            plain_diagnosis = (
+                f"Competing rival answers detected inside layers ({rival_pair}); "
+                f"2D Bipartite NMK surged to {bip_val:.3f}."
+            )
+        elif a_tau >= 4 or m4_root < 0.42:
+            scanner_state = "ABSTAIN"
+            plain_diagnosis = (
+                f"Diffuse uncertainty across {a_tau} live options (M4^(1/4) = {m4_root:.3f}); "
+                f"recommended to abstain or gather evidence."
+            )
+        else:
+            scanner_state = "ANSWER"
+            plain_diagnosis = (
+                f"Focused decision state ({a_tau} live option above tau, M4^(1/4) = {m4_root:.3f}, "
+                f"2D NMK = {bip_val:.3f})."
+            )
+
+        return {
+            "compute_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "tau": tau_val,
+            "scanner_state": scanner_state,
+            "conflict_alert": conflict_alert,
+            "plain_diagnosis": plain_diagnosis,
+            "eq1_a_tau": a_tau,
+            "eq1_a_002": a_002,
+            "eq2_a_of_s": a_tau,
+            "eq2_accessible_actions": accessible_actions,
+            "eq3_h_t_of_s": {
+                "layers_l": max(0, len(layer_norms) - 1),
+                "hidden_dim": int(h_t.shape[0]),
+                "h_t_l2_norm": round(float(h_t.norm().item()), 3),
+                "layer_norm_start": layer_norms[0] if layer_norms else 0.0,
+                "layer_norm_mid": layer_norms[len(layer_norms) // 2] if layer_norms else 0.0,
+                "layer_norm_final": layer_norms[-1] if layer_norms else 0.0,
+            },
+            "eq4_a_smooth": round(a_smooth_val, 4),
+            "eq4_t_smooth": round(t_smooth, 5),
+            "eq5_universal_input_sensitivity": {
+                "t_attribution": t_attr,
+                "severed_user_token_idx": sever_user_token_idx if severed_global_pos is not None else None,
+                "all_nonzero": all_nonzero,
+                "nonzero_tokens": nonzero_count,
+                "total_tokens": len(grad_norms),
+                "min_grad_norm": round(min(grad_norms), 6) if grad_norms else 0.0,
+                "max_grad_norm": round(max(grad_norms), 5) if grad_norms else 0.0,
+                "top_causal_token": top_causal,
+                "user_tokens": user_sensitivities,
+            },
+            "eq6_k_phi": {
+                "conservation_k_u": round(conservation, 8),
+                "m2_purity": round(m2, 6),
+                "m4_moment": round(m4, 6),
+                "m4_root_sharpness": round(m4_root, 5),
+                "shannon_bits": round(shannon_bits, 4),
+                "k_band": round(k_band, 5),
+            },
+            "eq7_nmk_operator": {
+                "nmk_value": round(nmk_val, 6),
+                "tau_grid": list(tau_grid),
+                "trace_profile": nmk_profile,
+                "bipartite_nmk_scalar": round(bip_val, 6),
+                "bipartite_nmk_t0": bipartite_nmk["nmk_t0"],
+                "bipartite_nmk_t1": bipartite_nmk["nmk_t1"],
+                "layer_coherence_profile": bipartite_nmk["layer_coherence_profile"],
+                "diffusion_monotone_nonincreasing": bipartite_nmk["diffusion_monotone_nonincreasing"],
+                "diffusion_t": float(t_diff),
+                "regularization_s": float(reg_s),
+                "subsystem_rank": top_m,
+            },
+        }, attn_mask
+
     def chat(
         self,
         messages: list[dict[str, str]],
         *,
         max_tokens: int = 160,
         temperature: float = 0.65,
+        metacognition: bool = False,
+        tau: float = 0.05,
+        steer_metacognition: bool = True,
+        sever_user_token_idx: int | None = None,
     ) -> dict[str, Any]:
         clean_msgs: list[dict[str, str]] = []
         for m in messages:
@@ -70,13 +497,38 @@ class LocalQwenEngine:
             else:
                 gen_kwargs["do_sample"] = False
 
+            processor: KlosterMetacognitionLogitsProcessor | None = None
+            seven_eq: dict[str, Any] | None = None
+            if metacognition:
+                last_user = ""
+                for cm in reversed(clean_msgs):
+                    if cm["role"] == "user":
+                        last_user = cm["content"]
+                        break
+                seven_eq, severed_mask = self._compute_7eq_metacognition(
+                    inputs["input_ids"],
+                    user_text=last_user,
+                    tau=tau,
+                    sever_user_token_idx=sever_user_token_idx,
+                )
+                if severed_mask is not None and int(severed_mask.shape[1]) == int(inputs["input_ids"].shape[1]):
+                    inputs["attention_mask"] = severed_mask
+                processor = KlosterMetacognitionLogitsProcessor(
+                    tau=tau,
+                    steer=steer_metacognition,
+                )
+                gen_kwargs["logits_processor"] = LogitsProcessorList([processor])
+
             with torch.no_grad():
                 out = self.model.generate(**inputs, **gen_kwargs)
             new_tokens = out[0][in_len:]
             text = self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
             out_len = int(new_tokens.shape[0])
+            meta_live = processor.finalize(self.tokenizer, new_tokens) if processor is not None else None
+            if meta_live is not None and seven_eq is not None:
+                meta_live["seven_equations"] = seven_eq
 
-        return {
+        doc: dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
             "object": "chat.completion",
             "created": int(time.time()),
@@ -94,6 +546,9 @@ class LocalQwenEngine:
                 "total_tokens": in_len + out_len,
             },
         }
+        if meta_live is not None:
+            doc["metacognition_live"] = meta_live
+        return doc
 
 
 def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
@@ -109,8 +564,17 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def do_HEAD(self) -> None:
+            path = self.path.split("?", 1)[0]
+            self.send_response(200 if path in ("/health", "/", "/xray", "/xray/", "/v1/models", "/favicon.ico") else 404)
+            self.end_headers()
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
             if path in ("/health", "/"):
                 self._send_json(
                     200,
@@ -121,6 +585,13 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                         "load_seconds": engine.load_seconds,
                     },
                 )
+            elif path in ("/xray", "/xray/"):
+                raw_html = render_tomography_xray_html("/v1/chat/completions").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_html)))
+                self.end_headers()
+                self.wfile.write(raw_html)
             elif path == "/v1/models":
                 self._send_json(
                     200,
@@ -152,7 +623,20 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                 messages = body.get("messages") or []
                 max_tokens = body.get("max_tokens", 160)
                 temperature = body.get("temperature", 0.65)
-                resp = engine.chat(messages, max_tokens=max_tokens, temperature=temperature)
+                metacognition = bool(body.get("metacognition", False))
+                tau = float(body.get("tau", 0.05))
+                steer_metacognition = bool(body.get("steer_metacognition", True))
+                raw_sev = body.get("sever_user_token_idx")
+                sever_user_token_idx = int(raw_sev) if raw_sev is not None else None
+                resp = engine.chat(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    metacognition=metacognition,
+                    tau=tau,
+                    steer_metacognition=steer_metacognition,
+                    sever_user_token_idx=sever_user_token_idx,
+                )
                 self._send_json(200, resp)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})

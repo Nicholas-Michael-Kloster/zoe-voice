@@ -181,4 +181,10 @@ cd models && curl -LO https://github.com/thewh1teagle/kokoro-onnx/releases/downl
           && curl -LO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
 ```
 
-To play Zoe from a hardware controller (CC 20–24 knobs, channel-10 pads), run `zoe-voice live --port "<name>" --lines script.txt`.
+To play Zoe from a hardware controller (CC 20-24 knobs, channel-10 pads), run `zoe-voice live --port "<name>" --lines script.txt`.
+
+## Local Loopback Qwen2.5 & Behavioral Tomography Live X-Ray (`zoe_local_llm_server.py`)
+
+`zoe_local_llm_server.py` runs strictly on `127.0.0.1:8080` (`$0.00` cloud cost), serving:
+- `POST /v1/chat/completions` (with `metacognition=true`): evaluates all 7 Operational Metacognition and Behavioral Tomography equations on real `Qwen/Qwen2.5-0.5B-Instruct` tensors (`t_attr = 0.05` non-saturated Eq. 5 token attribution, 2D bipartite `NMK` with partial trace `Tr_z`, and automatic rival-attractor `conflict_alert`).
+- `GET /xray`: zero-CDN dark-luxury Interactive Live X-Ray browser UI (`http://127.0.0.1:8080/xray`).
