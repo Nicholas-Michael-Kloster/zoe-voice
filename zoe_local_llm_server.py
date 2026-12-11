@@ -48,8 +48,39 @@ ALLOWLISTED_MODELS: dict[str, dict[str, Any]] = {
         "label": "Qwen2.5-1.5B (High-Accuracy 96.7%, 28L)",
         "params": "1.5B",
         "cache_dir": "/media/cowboy/research/.hf_cache",
+        # NTFS cannot store HF cache symlinks, so real weights live in a flat local_dir
+        "local_dir": "/media/cowboy/research/models/Qwen2.5-1.5B-Instruct",
+    },
+    # Different model families give THM-15 C_K genuinely independent votes (no shared training bias)
+    "ibm-granite/granite-3.1-1b-a400m-instruct": {
+        "label": "IBM Granite 3.1 1B-A400M MoE (Fast, Apache-2.0)",
+        "params": "1.3B (400M active)",
+        "cache_dir": None,
+        "local_dir": "/home/cowboy/models/granite-3.1-1b-a400m-instruct",
+    },
+    "HuggingFaceTB/SmolLM2-1.7B-Instruct": {
+        "label": "SmolLM2-1.7B (Hugging Face, Apache-2.0, 24L)",
+        "params": "1.7B",
+        "cache_dir": None,
+        "local_dir": "/media/cowboy/research/models/SmolLM2-1.7B-Instruct",
     },
 }
+
+
+def _weights_present(directory: Path) -> bool:
+    """True only when a real (non-placeholder) safetensors file exists (> 1 MB)."""
+    try:
+        return any(p.stat().st_size > 1_000_000 for p in directory.rglob("*.safetensors"))
+    except OSError:
+        return False
+
+
+def _resolve_local_source(model_id: str) -> str | None:
+    meta = ALLOWLISTED_MODELS[model_id]
+    local_dir = meta.get("local_dir")
+    if local_dir and _weights_present(Path(local_dir)):
+        return str(local_dir)
+    return None
 
 
 class KlosterMetacognitionLogitsProcessor(LogitsProcessor):
@@ -212,7 +243,8 @@ class KlosterMetacognitionLogitsProcessor(LogitsProcessor):
 
 
 class LocalQwenEngine:
-    def __init__(self, model_id: str = MODEL_ID) -> None:
+    def __init__(self, model_id: str = MODEL_ID, dtype: str = "float32") -> None:
+        self.torch_dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}.get(dtype, torch.float32)
         self.lock = threading.Lock()
         self.model_id = ""
         self.tokenizer: Any = None
@@ -235,8 +267,11 @@ class LocalQwenEngine:
             gc.collect()
 
         t0 = time.time()
-        self.tokenizer = AutoTokenizer.from_pretrained(model_id, **kwargs)
-        self.model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32, **kwargs)
+        source = _resolve_local_source(model_id)
+        if source is not None:
+            kwargs = {"local_files_only": True}
+        self.tokenizer = AutoTokenizer.from_pretrained(source or model_id, **kwargs)
+        self.model = AutoModelForCausalLM.from_pretrained(source or model_id, dtype=self.torch_dtype, **kwargs)
         self.model.eval()
         self.model_id = model_id
         self.load_seconds = round(time.time() - t0, 2)
@@ -259,7 +294,7 @@ class LocalQwenEngine:
         for mid, meta in ALLOWLISTED_MODELS.items():
             cache_base = Path(meta["cache_dir"]) if meta.get("cache_dir") else (Path.home() / ".cache" / "huggingface" / "hub")
             slug = "models--" + mid.replace("/", "--")
-            cached = (cache_base / slug).is_dir()
+            cached = _resolve_local_source(mid) is not None or _weights_present(cache_base / slug)
             out.append(
                 {
                     "id": mid,
@@ -645,6 +680,9 @@ class LocalQwenEngine:
         steer_metacognition: bool = True,
         sever_user_token_idx: int | None = None,
         scan_sentence: bool = False,
+        logprobs: bool = False,
+        top_logprobs: int = 0,
+        n: int = 1,
     ) -> dict[str, Any]:
         clean_msgs: list[dict[str, str]] = []
         for m in messages:
@@ -678,6 +716,9 @@ class LocalQwenEngine:
 
             processor: KlosterMetacognitionLogitsProcessor | None = None
             seven_eq: dict[str, Any] | None = None
+            lp_content: list[dict[str, Any]] | None = None
+            extra_texts = []
+            extra_tokens = 0
             if metacognition:
                 last_user = ""
                 for cm in reversed(clean_msgs):
@@ -718,11 +759,29 @@ class LocalQwenEngine:
                     "sentence_timeline": sentence_timeline,
                 }
             else:
+                want_lp = bool(logprobs)
+                n_seq = max(1, min(int(n or 1), 8)) if (temp > 0.05 and not want_lp and processor is None) else 1
+                if n_seq > 1:
+                    # Batched sampling: S drafts in one generate call (THM-13 draws share the prompt prefill)
+                    gen_kwargs["num_return_sequences"] = n_seq
+                if want_lp:
+                    # Raw (unprocessed) per-step logits give the model's true next-token distribution
+                    gen_kwargs["output_logits"] = True
+                    gen_kwargs["return_dict_in_generate"] = True
                 with torch.no_grad():
                     out = self.model.generate(**inputs, **gen_kwargs)
-                new_tokens = out[0][in_len:]
+                seq = out.sequences if want_lp else out
+                extra_texts: list[str] = []
+                if n_seq > 1:
+                    eos = self.tokenizer.eos_token_id
+                    for row in seq[1:]:
+                        extra_texts.append(self.tokenizer.decode(row[in_len:], skip_special_tokens=True).strip())
+                    extra_tokens = int(sum(int((row[in_len:] != eos).sum().item()) for row in seq[1:]))
+                new_tokens = seq[0][in_len:]
                 text = self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
                 out_len = int(new_tokens.shape[0])
+                if want_lp:
+                    lp_content = self._logprobs_content(out.logits, new_tokens, top_logprobs)
                 meta_live = processor.finalize(self.tokenizer, new_tokens) if processor is not None else None
                 if meta_live is not None and seven_eq is not None:
                     meta_live["seven_equations"] = seven_eq
@@ -763,7 +822,77 @@ class LocalQwenEngine:
         }
         if meta_live is not None:
             doc["metacognition_live"] = meta_live
+        if lp_content is not None:
+            doc["choices"][0]["logprobs"] = {"content": lp_content}
+        for idx, extra in enumerate(extra_texts, start=1):
+            doc["choices"].append({"index": idx, "message": {"role": "assistant", "content": extra},
+                                   "finish_reason": "stop"})
+        if extra_texts:
+            doc["usage"]["completion_tokens"] += extra_tokens
+            doc["usage"]["total_tokens"] += extra_tokens
         return doc
+
+    def _logprobs_content(self, step_logits: Any, new_tokens: Any, top_k: int) -> list[dict[str, Any]]:
+        """OpenAI-format per-token logprobs from raw generation logits (temperature 1)."""
+        k = max(0, min(int(top_k or 0), 20))
+        content: list[dict[str, Any]] = []
+        n_steps = min(len(step_logits), int(new_tokens.shape[0]))
+        for i in range(n_steps):
+            logp = torch.log_softmax(step_logits[i][0].float(), dim=-1)
+            tid = int(new_tokens[i].item())
+            entry: dict[str, Any] = {
+                "token": self.tokenizer.decode([tid], skip_special_tokens=False),
+                "logprob": round(float(logp[tid].item()), 6),
+                "top_logprobs": [],
+            }
+            if k > 0:
+                vals, idxs = torch.topk(logp, k)
+                entry["top_logprobs"] = [
+                    {
+                        "token": self.tokenizer.decode([int(j)], skip_special_tokens=False),
+                        "logprob": round(float(v), 6),
+                    }
+                    for v, j in zip(vals.tolist(), idxs.tolist())
+                ]
+            content.append(entry)
+        return content
+
+    def next_token_dist(
+        self,
+        messages: list[dict[str, str]],
+        prefix_token_ids: list[int] | None = None,
+        top_k: int = 10,
+    ) -> dict[str, Any]:
+        """One forward pass: next-token distribution after the chat prompt plus an optional token prefix.
+
+        Supports exact multi-horizon prefix pruning A_tau^(h) (THM-02) from a client.
+        """
+        clean_msgs = [
+            {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in messages
+            if str(m.get("content", "")).strip()
+        ] or [{"role": "user", "content": "Hello"}]
+        k = max(1, min(int(top_k or 10), 50))
+        prefix = [int(t) for t in (prefix_token_ids or [])][:256]
+        with self.lock:
+            prompt = self.tokenizer.apply_chat_template(clean_msgs, tokenize=False, add_generation_prompt=True)
+            ids = self.tokenizer(prompt, return_tensors="pt", truncation=True, max_length=2048)["input_ids"]
+            if prefix:
+                ids = torch.cat([ids, torch.tensor([prefix], dtype=ids.dtype)], dim=1)
+            with torch.no_grad():
+                logits = self.model(input_ids=ids).logits[0, -1].float()
+            probs = torch.softmax(logits, dim=-1)
+            vals, idxs = torch.topk(probs, k)
+            token_ids = [int(j) for j in idxs.tolist()]
+            top = [float(v) for v in vals.tolist()]
+            return {
+                "model": self.model_id,
+                "token_ids": token_ids,
+                "tokens": [self.tokenizer.decode([j], skip_special_tokens=False) for j in token_ids],
+                "probs": [round(v, 8) for v in top],
+                "tail_mass": round(max(0.0, 1.0 - math.fsum(top)), 8),
+                "eos_token_id": int(self.tokenizer.eos_token_id) if self.tokenizer.eos_token_id is not None else None,
+            }
 
 
 def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
@@ -833,6 +962,24 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
+            if path == "/v1/next_token_dist":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > 2 * 1024 * 1024:
+                        self._send_json(400, {"error": "Invalid Content-Length"})
+                        return
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    self._send_json(
+                        200,
+                        engine.next_token_dist(
+                            body.get("messages") or [],
+                            prefix_token_ids=body.get("prefix_token_ids") or [],
+                            top_k=int(body.get("top_k", 10)),
+                        ),
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
             if path != "/v1/chat/completions":
                 self._send_json(404, {"error": f"Unknown path {path}"})
                 return
@@ -860,6 +1007,9 @@ def make_handler(engine: LocalQwenEngine) -> type[BaseHTTPRequestHandler]:
                     steer_metacognition=steer_metacognition,
                     sever_user_token_idx=sever_user_token_idx,
                     scan_sentence=scan_sentence,
+                    logprobs=bool(body.get("logprobs", False)),
+                    top_logprobs=int(body.get("top_logprobs") or 0),
+                    n=int(body.get("n") or 1),
                 )
                 self._send_json(200, resp)
             except Exception as exc:
@@ -873,10 +1023,12 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model", default=MODEL_ID, choices=sorted(ALLOWLISTED_MODELS))
+    parser.add_argument("--dtype", default="float32", choices=("float32", "bfloat16"),
+                        help="bfloat16 halves RAM for extra cascade tiers (slower on CPUs without AVX512-BF16)")
     args = parser.parse_args()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("Refusing non-loopback host")
-    engine = LocalQwenEngine(args.model)
+    engine = LocalQwenEngine(args.model, dtype=args.dtype)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
     print(
         f"Zoe Local Qwen2.5 server ready on http://{args.host}:{args.port} "
