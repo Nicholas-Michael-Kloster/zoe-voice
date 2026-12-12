@@ -1,5 +1,7 @@
 # zoe-voice
 
+![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
+
 **An expressive, MIDI-style voice engine for Zoe.** Five mood controllers work like synth knobs, non-verbal sounds trigger like drum pads, silence is a deliberate "rest", and the whole performance exports to a Standard MIDI File, so you can edit Zoe's feelings in a sequencer.
 
 Runs offline on CPU. No GPU needed.
