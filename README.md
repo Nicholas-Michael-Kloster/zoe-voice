@@ -1,3 +1,5 @@
+> **Consolidated Repository Notice:** `zoe-voice` is now maintained inside [**Zoe**](https://github.com/Nicholas-Michael-Kloster/Zoe/tree/main/companions/zoe-voice).
+
 # zoe-voice
 
 ![](https://komarev.com/ghpvc/?username=Ablation-Tool&color=grey)
